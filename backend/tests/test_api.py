@@ -36,8 +36,8 @@ def client(db):
     upsert_listing(db, raw(rent=1850))  # price drop on the first one
     db.commit()
     compute_commutes(db, db.exec(select(Unit)).all())
-    from partly.api.main import app
-    with TestClient(app) as c:
+    from partly.api.main import create_app
+    with TestClient(create_app()) as c:  # fresh app: its own rate-limit counters
         yield c
 
 
@@ -113,3 +113,118 @@ def test_api_hides_stored_placeholder_landlord(client, db):
     db.add(unit)
     db.commit()
     assert client.get(f"/api/listings/{unit.id}").json()["landlord"] is None
+
+
+# ---- Input validation, pagination, sorting ------------------------------------------------
+
+def test_missing_listing_is_404(client, db):
+    assert client.get("/api/listings/999999").status_code == 404
+    orphan = Unit(address_key="1 nowhere|", street="1 Nowhere")  # a unit no source lists any more
+    db.add(orphan)
+    db.commit()
+    assert client.get(f"/api/listings/{orphan.id}").status_code == 404
+
+
+@pytest.mark.parametrize("params", [
+    {"limit": 301}, {"limit": 0}, {"offset": -1}, {"sort": "price"}, {"mode": "train"},
+    {"q": "x" * 101}, {"source": "zillow"}, {"available_by": "next week"}, {"beds_min": "two"},
+])
+def test_invalid_params_are_rejected(client, params):
+    assert client.get("/api/listings", params=params).status_code == 422
+
+
+def test_pagination_sorting_and_search(client):
+    get = lambda **p: client.get("/api/listings", params=p).json()
+    everything = [r["title"] for r in get()["results"]]
+    page = get(limit=1, offset=1)
+    assert page["total"] == 3 and [r["title"] for r in page["results"]] == everything[1:2]
+    assert get(offset=10)["results"] == []
+    walk = [r["commute"]["walk"] for r in get(sort="commute", mode="walk")["results"]]
+    assert walk == sorted(walk)
+    pp = [r["rent_per_person_est"] for r in get(sort="rent_pp")["results"]]
+    assert pp == sorted(pp)
+    newest = [r["first_seen"] for r in get(sort="newest")["results"]]
+    assert newest == sorted(newest, reverse=True)
+    assert [r["title"] for r in get(q="PATTERSON")["results"]] == ["27 East Patterson Avenue"]
+
+
+# ---- Security headers, CORS, caching, docs, static files ---------------------------------
+
+def _app_client(monkeypatch, **overrides):
+    from partly.api.main import create_app
+    from partly.config import settings
+
+    for k, v in overrides.items():
+        monkeypatch.setattr(settings, k, v)
+    return TestClient(create_app())
+
+
+def test_security_and_cache_headers(client):
+    from partly.api.main import API_CACHE
+
+    api, page, missing = client.get("/api/meta"), client.get("/"), client.get("/api/listings/999999")
+    for r in (api, page, missing):
+        assert "script-src 'self'" in r.headers["content-security-policy"]
+        assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
+        assert r.headers["x-content-type-options"] == "nosniff"
+        assert r.headers["x-frame-options"] == "DENY"
+        assert "strict-transport-security" not in r.headers  # production only
+    assert api.headers["cache-control"] == API_CACHE
+    assert missing.headers.get("cache-control") != API_CACHE  # errors are never cached by the CDN
+
+
+def test_production_adds_hsts_and_hides_docs(client, monkeypatch):
+    assert client.get("/docs").status_code == 200
+    prod = _app_client(monkeypatch, env="production")
+    assert prod.get("/docs").status_code == 404 and prod.get("/openapi.json").status_code == 404
+    assert prod.get("/api/meta").headers["strict-transport-security"].startswith("max-age=")
+
+
+def test_cors_only_for_configured_origins(client, monkeypatch):
+    origin = {"Origin": "https://evil.test"}
+    assert "access-control-allow-origin" not in client.get("/api/meta", headers=origin).headers
+    c = _app_client(monkeypatch, cors_origins=("https://partly.test",))
+    assert c.get("/api/meta", headers={"Origin": "https://partly.test"}).headers[
+        "access-control-allow-origin"] == "https://partly.test"
+    assert "access-control-allow-origin" not in c.get("/api/meta", headers=origin).headers
+
+
+@pytest.mark.parametrize("path", ["/tests/smoke.mjs", "/Tests/smoke.mjs", "/x/../tests/smoke.mjs"])
+def test_frontend_test_files_are_not_served(client, path):
+    assert client.get(path).status_code == 404
+    assert client.get("/app.js").status_code == 200
+
+
+# ---- Rate limiting -------------------------------------------------------------------------
+
+def test_rate_limit_returns_429_with_retry_after(client, monkeypatch):
+    c = _app_client(monkeypatch, rate_limit_per_min=3)
+    assert [c.get("/api/meta").status_code for _ in range(3)] == [200] * 3
+    r = c.get("/api/meta")
+    assert r.status_code == 429 and 1 <= int(r.headers["retry-after"]) <= 60
+    assert "cache-control" not in r.headers
+    assert c.get("/").status_code == 200  # static files aren't limited
+    # Outside production X-Forwarded-For is spoofable, so it can't be used to dodge the limit.
+    assert c.get("/api/meta", headers={"X-Forwarded-For": "1.2.3.4"}).status_code == 429
+
+
+def test_rate_limit_is_per_client_behind_the_proxy(client, monkeypatch):
+    c = _app_client(monkeypatch, rate_limit_per_min=1, env="production")
+    a, b = {"X-Forwarded-For": "1.1.1.1, 10.0.0.1"}, {"X-Forwarded-For": "2.2.2.2"}
+    assert c.get("/api/meta", headers=a).status_code == 200
+    assert c.get("/api/meta", headers=a).status_code == 429
+    assert c.get("/api/meta", headers=b).status_code == 200
+
+
+def test_rate_limiter_window_slides():
+    from partly.api.limits import RateLimiter, retry_after
+
+    now = [0.0]
+    rl = RateLimiter(2, window=60, clock=lambda: now[0])
+    assert rl.check("a") == 0 and rl.check("a") == 0
+    now[0] = 10
+    assert rl.check("a") == pytest.approx(50)  # oldest hit expires at t=60
+    assert rl.check("b") == 0
+    now[0] = 60
+    assert rl.check("a") == 0
+    assert retry_after(0.2) == "1" and retry_after(49.1) == "50"

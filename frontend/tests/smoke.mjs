@@ -19,6 +19,13 @@ const results = [
   listing(1, "Owned Place", { landlord: { name: "S&G Properties", phone: "614-395-1993", email: null } }),
   listing(2, "Sublet No Owner", { landlord: null }),
   listing(3, "Bad URL No Owner", { landlord: null, url: "javascript:alert(1)" }),
+  // Scraped text is untrusted: none of these may become markup or run script.
+  listing(4, `XSS <img src=x onerror="window.__xss=1">`, {
+    neighborhood: "<script>window.__xss=1</script>", description: `<img src=x onerror="window.__xss=1">`,
+    amenities: [`<svg onload="window.__xss=1">`], photos: ["javascript:window.__xss=1"],
+    landlord: { name: `<b onmouseover="window.__xss=1">Evil</b>`, phone: "<i>1</i>", email: null },
+  }),
+  listing(5, "Broken Photo", { photos: ["https://example.test/missing.jpg"] }),
 ];
 const meta = {
   market: { key: "columbus", name: "Ohio State / Columbus",
@@ -35,7 +42,9 @@ try {
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.route("**/api/meta", (r) => r.fulfill({ json: meta }));
-  await page.route("**/api/listings?**", (r) => r.fulfill({ json: { total: 3, offset: 0, limit: 300, results } }));
+  await page.route("**/api/listings?**", (r) => r.fulfill({ json: { total: results.length, offset: 0, limit: 300, results } }));
+  await page.route("https://example.test/missing.jpg", (r) => r.fulfill({ status: 404, body: "" }));
+  page.on("dialog", (d) => { errors.push(`dialog: ${d.message()}`); d.dismiss(); });
   await page.goto(base, { waitUntil: "networkidle" });
   await page.waitForFunction(() => !/Finding/.test(document.getElementById("headline").textContent));
 
@@ -53,6 +62,16 @@ try {
   const bad = card("Bad URL No Owner");
   check(await bad.locator("a[href^='javascript:']").count() === 0, "javascript: URL is never a link");
   check(/Owner not listed/.test(await bad.innerText()), "unsafe URL falls back to 'Owner not listed'");
+
+  const xss = card("XSS");
+  check(await xss.count() === 1, "listing with markup in its fields still renders");
+  check(await xss.locator("script, svg, [onerror], [onload], [onmouseover], img:not(.thumb)").count() === 0, "scraped text never becomes markup");
+  check(/<img src=x/.test(await xss.locator("h2").innerText()), "markup in a title is shown as text");
+  check(await xss.locator("img.thumb").count() === 0, "javascript: photo URL is not rendered");
+  check(await page.evaluate(() => window.__xss) === undefined, "no injected script ran");
+  await page.waitForFunction(() => !document.querySelector("article.card img.thumb[src$='missing.jpg']"),
+                             null, { timeout: 5000 }).catch(() => {});
+  check(await card("Broken Photo").locator("img.thumb").count() === 0, "a photo that fails to load is removed");
 
   check(errors.length === 0, `no page errors (${errors.join("; ")})`);
 } finally {

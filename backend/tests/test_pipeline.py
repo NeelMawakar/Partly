@@ -1,5 +1,5 @@
 import pytest
-from datetime import date, timedelta
+from datetime import timedelta
 
 from sqlmodel import select
 
@@ -469,3 +469,97 @@ def test_orphan_landlords_are_removed_after_a_crawl(db, monkeypatch):
     runmod.crawl_source("krg", fetcher=object())
     db.expire_all()
     assert [l.name for l in db.exec(select(Landlord)).all()] == ["Kohr Royer Griffith"]  # in use: kept
+
+
+# ---- Routed commutes (ORS) and usage budgets ----------------------------------------------
+
+def _ors_client(calls, status=200, body=None):
+    import httpx
+
+    def handler(req):
+        calls.append(req)
+        n = len(__import__("json").loads(req.content)["destinations"])
+        if body is not None:
+            return httpx.Response(status, json=body)
+        return httpx.Response(status, json={"durations": [[600.0] * n], "distances": [[1500.0] * n]})
+
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_ors_routed_commutes_are_stored(db, monkeypatch):
+    from partly.config import settings
+
+    monkeypatch.setattr(settings, "ors_api_key", "test-key")
+    upsert_listing(db, raw())
+    db.commit()
+    calls = []
+    compute_commutes(db, db.exec(select(Unit)).all(), client=_ors_client(calls))
+    assert len(calls) == 3 and calls[0].headers["authorization"] == "test-key"
+    rows = db.exec(select(Commute)).all()
+    assert {(c.method, c.minutes, c.meters) for c in rows} == {("ors", 10.0, 1500.0)}
+
+
+@pytest.mark.parametrize("status,body", [(500, {"error": "boom"}), (200, {"unexpected": True})])
+def test_ors_failure_falls_back_to_estimates(db, monkeypatch, status, body):
+    from partly.config import settings
+
+    monkeypatch.setattr(settings, "ors_api_key", "test-key")
+    upsert_listing(db, raw())
+    db.commit()
+    compute_commutes(db, db.exec(select(Unit)).all(), client=_ors_client([], status, body))
+    assert {c.method for c in db.exec(select(Commute)).all()} == {"estimate"}
+
+
+def test_ors_budget_caps_requests_and_rest_are_retried_later(db, monkeypatch):
+    from partly.config import settings
+    from partly.pipeline.commute import units_needing_commutes
+
+    monkeypatch.setattr(settings, "ors_api_key", "test-key")
+    monkeypatch.setattr(settings, "ors_max_requests", 1)
+    upsert_listing(db, raw())
+    db.commit()
+    calls = []
+    compute_commutes(db, db.exec(select(Unit)).all(), client=_ors_client(calls))
+    assert len(calls) == 1
+    methods = {c.mode: c.method for c in db.exec(select(Commute)).all()}
+    assert methods == {"walk": "ors", "bike": "estimate", "drive": "estimate"}
+    assert len(units_needing_commutes(db)) == 1  # estimates are upgraded on the next run
+    monkeypatch.setattr(settings, "ors_api_key", None)
+    assert units_needing_commutes(db) == []  # without a key, estimates are final
+
+
+def test_geocoding_is_capped_per_run(db, monkeypatch):
+    from partly.config import settings
+    from partly.pipeline import run as runmod
+
+    for i in range(3):
+        upsert_listing(db, raw(source_id=str(i), street=f"{i} Nowhere St", lat=None, lng=None))
+    db.commit()
+    monkeypatch.setattr(settings, "geocode_max_per_run", 2)
+    looked_up = []
+    monkeypatch.setattr(runmod, "geocode", lambda session, street, *a: looked_up.append(street))
+    assert runmod.enrich()["geocode_misses"] == 2
+    assert len(looked_up) == 2
+
+
+@pytest.mark.parametrize("complete,warned", [(True, False), (False, True)])
+def test_partial_crawl_warning_only_for_partial_crawls(db, monkeypatch, caplog, complete, warned):
+    import httpx
+
+    from partly.pipeline import run as runmod
+    from partly.scrapers.base import BaseScraper, Fetcher
+
+    class Fake(BaseScraper):
+        name = "krg"
+
+        def scrape(self):
+            self.complete = complete
+            yield raw(source="krg", source_id="1", street="1 Some St")
+
+    fetcher = Fetcher(user_agent="t", min_delay=0,
+                      client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(404))))
+    monkeypatch.setitem(runmod.SCRAPERS, "krg", Fake)
+    with caplog.at_level("WARNING", logger="partly.pipeline.run"):
+        run = runmod.crawl_source("krg", fetcher=fetcher)
+    assert run.status == ("ok" if complete else "partial")
+    assert ("partial crawl" in caplog.text) is warned
