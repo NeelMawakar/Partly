@@ -5,8 +5,9 @@ from contextlib import asynccontextmanager
 from datetime import date
 from typing import Literal, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlmodel import Session, select
 
@@ -15,15 +16,24 @@ from ..db import get_engine, init_db
 from ..pipeline.normalize import is_placeholder_name
 from ..models import Commute, CrawlRun, Landlord, PriceSnapshot, SourceListing, Unit, utcnow
 from ..scrapers.registry import SCRAPERS
+from .limits import RateLimiter, retry_after
+
+router = APIRouter(prefix="/api")
+
+# Scraped photos come from many hosts, hence img-src https:. Inline style attributes are used
+# for the score dial; scripts are same-origin only.
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+       "font-src https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self'; "
+       "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+# Listing data changes every few hours, so let the CDN (Vercel's edge) answer repeat requests.
+# Revisit before adding any per-user response: it must not be cached publicly.
+API_CACHE = "public, max-age=0, s-maxage=300, stale-while-revalidate=600"
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
     yield
-
-
-app = FastAPI(title="Partly API", version="0.1.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET"], allow_headers=["*"])
 
 
 def get_session():
@@ -123,7 +133,7 @@ def _serialize(unit: Unit, listings: list[SourceListing], commutes: dict, landlo
     return out
 
 
-@app.get("/api/listings")
+@router.get("/listings")
 def list_listings(
     session: Session = Depends(get_session),
     max_rent: Optional[int] = Query(None, description="Max whole-unit monthly rent"),
@@ -134,10 +144,10 @@ def list_listings(
     mode: Mode = "walk",
     available_by: Optional[date] = Query(None, description="Must be available on or before this date"),
     include_unavailable: bool = False,
-    source: Optional[str] = None,
-    q: Optional[str] = Query(None, description="Text search in address/title/neighborhood"),
+    source: Optional[Literal[tuple(SCRAPERS)]] = None,
+    q: Optional[str] = Query(None, max_length=100, description="Text search in address/title/neighborhood"),
     sort: Literal["rent", "commute", "newest", "rent_pp"] = "rent",
-    limit: int = Query(50, ge=1, le=500),
+    limit: int = Query(50, ge=1, le=300),
     offset: int = Query(0, ge=0),
 ):
     units, listings, commutes, landlords = _load(session)
@@ -182,7 +192,7 @@ def list_listings(
     return {"total": len(rows), "offset": offset, "limit": limit, "results": rows[offset:offset + limit]}
 
 
-@app.get("/api/listings/{unit_id}")
+@router.get("/listings/{unit_id}")
 def get_listing(unit_id: int, session: Session = Depends(get_session)):
     units, listings, commutes, landlords = _load(session, unit_ids=[unit_id])
     if not units:
@@ -198,7 +208,7 @@ def get_listing(unit_id: int, session: Session = Depends(get_session)):
     return _serialize(u, ls, commutes.get(u.id, {}), landlords.get(u.landlord_id), history)
 
 
-@app.get("/api/meta")
+@router.get("/meta")
 def meta(session: Session = Depends(get_session)):
     runs = {}
     for name in SCRAPERS:
@@ -221,6 +231,60 @@ def meta(session: Session = Depends(get_session)):
     }
 
 
-_frontend = REPO_DIR / "frontend"
-if _frontend.is_dir():
-    app.mount("/", StaticFiles(directory=_frontend, html=True), name="frontend")
+class _Frontend(StaticFiles):
+    """The static frontend, minus its test files."""
+
+    async def get_response(self, path, scope):
+        if path.replace("\\", "/").lower().split("/")[0] == "tests":
+            raise HTTPException(404)
+        return await super().get_response(path, scope)
+
+
+def _client_ip(request: Request) -> str:
+    # Behind Vercel the proxy sets X-Forwarded-For to the real client; elsewhere it's spoofable.
+    if settings.production and (fwd := request.headers.get("x-forwarded-for")):
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def create_app() -> FastAPI:
+    prod = settings.production
+    app = FastAPI(title="Partly API", version="0.1.0", lifespan=lifespan, docs_url=None if prod else "/docs",
+                  redoc_url=None if prod else "/redoc", openapi_url=None if prod else "/openapi.json")
+    app.include_router(router)
+    limiter = RateLimiter(settings.rate_limit_per_min)
+
+    @app.middleware("http")
+    async def rate_limit(request: Request, call_next):
+        if request.url.path.startswith("/api/"):
+            wait = limiter.check(_client_ip(request))
+            if wait:
+                return JSONResponse({"detail": "Too many requests"}, status_code=429,
+                                    headers={"Retry-After": retry_after(wait)})
+        return await call_next(request)
+
+    if settings.cors_origins:
+        app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins), allow_methods=["GET"],
+                           allow_headers=["Accept", "Content-Type"])
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        h = response.headers
+        h["Content-Security-Policy"] = CSP
+        h["X-Content-Type-Options"] = "nosniff"
+        h["X-Frame-Options"] = "DENY"
+        h["Referrer-Policy"] = "no-referrer"
+        if prod:
+            h["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        if request.method == "GET" and request.url.path.startswith("/api/") and response.status_code == 200:
+            h["Cache-Control"] = API_CACHE
+        return response
+
+    frontend = REPO_DIR / "frontend"
+    if frontend.is_dir():
+        app.mount("/", _Frontend(directory=frontend, html=True), name="frontend")
+    return app
+
+
+app = create_app()

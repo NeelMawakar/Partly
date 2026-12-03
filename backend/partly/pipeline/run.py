@@ -5,6 +5,7 @@ import logging
 
 from sqlmodel import Session, select
 
+from ..config import settings
 from ..db import get_engine, init_db
 from ..models import CrawlRun, Unit, utcnow
 from ..scrapers.base import Fetcher
@@ -56,11 +57,11 @@ def crawl_source(name: str, fetcher: Fetcher | None = None, max_pages: int | Non
                     log.info("%s: %d listings", name, counts["seen"])
             if scraper.complete and counts["seen"] > 0:
                 counts["deactivated"] = deactivate_unseen(session, name, started)
+            else:
+                log.warning("%s: partial crawl, skipping inactivation", name)
             removed = delete_orphan_landlords(session)
             if removed:
                 log.info("%s: removed %d landlord(s) no longer referenced", name, removed)
-            else:
-                log.warning("%s: partial crawl, skipping inactivation", name)
             run.status = "ok" if scraper.complete and not scraper.errors else "partial"
         except Exception as e:
             session.rollback()
@@ -96,7 +97,9 @@ def enrich() -> dict:
     """Geocode units without coordinates, then fill commute times."""
     init_db()
     with Session(get_engine()) as session:
-        missing = session.exec(select(Unit).where(Unit.lat.is_(None), Unit.active == True)).all()  # noqa: E712
+        # Capped per run (Nominatim allows ~1 request/s); the rest are picked up next run.
+        missing = session.exec(select(Unit).where(Unit.lat.is_(None), Unit.active == True)  # noqa: E712
+                               .limit(settings.geocode_max_per_run)).all()
         geocoded = 0
         for unit in missing:
             hit = geocode(session, unit.street, unit.city, unit.state, unit.zip)

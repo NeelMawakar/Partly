@@ -59,6 +59,21 @@ class Settings:
         default_factory=lambda: float(os.environ.get("PARTLY_CRAWL_HOURS", "6"))
     )
     market: Market = COLUMBUS
+    # "production" turns on HSTS, hides /docs and trusts the proxy's X-Forwarded-For (Vercel).
+    env: str = field(default_factory=lambda: os.environ.get("PARTLY_ENV", "development"))
+    # Origins allowed to call the API cross-site. Empty: same-origin only.
+    cors_origins: tuple[str, ...] = field(default_factory=lambda: tuple(
+        o.strip() for o in os.environ.get("PARTLY_CORS_ORIGINS", "").split(",") if o.strip()))
+    # Requests per minute per client IP on /api/* (per process; also set a Vercel Firewall rule).
+    rate_limit_per_min: int = field(default_factory=lambda: int(os.environ.get("PARTLY_RATE_LIMIT_PER_MIN", "120")))
+    # Usage budgets per enrich run, so a large backlog can't burn the ORS quota or abuse Nominatim.
+    ors_max_requests: int = field(default_factory=lambda: int(os.environ.get("PARTLY_ORS_MAX_REQUESTS", "200")))
+    geocode_max_per_run: int = field(
+        default_factory=lambda: int(os.environ.get("PARTLY_GEOCODE_MAX_PER_RUN", "300")))
+
+    @property
+    def production(self) -> bool:
+        return self.env == "production"
 
 
 settings = Settings()

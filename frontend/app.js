@@ -129,10 +129,10 @@
         ? `<a class="btn small primary" href="${esc(l.url)}" target="_blank" rel="noopener" title="Owner not listed: contact details are on the original listing">View listing ↗</a>`
         : `<span class="muted">Owner not listed</span>`;
     }
-    if (l.outreach === "none") return `<button class="btn small primary" data-act="message" data-id="${l.id}">Message landlord</button>`;
-    if (l.outreach === "replied") return `<button class="btn small primary" data-act="book" data-id="${l.id}">Book viewing</button>`;
+    if (l.outreach === "none") return `<button class="btn small primary" data-act="message" data-id="${esc(l.id)}">Message landlord</button>`;
+    if (l.outreach === "replied") return `<button class="btn small primary" data-act="book" data-id="${esc(l.id)}">Book viewing</button>`;
     if (l.outreach === "booked") return `<button class="btn small" data-act="show-viewing">See viewing</button>`;
-    return `<button class="btn small" data-act="thread" data-id="${l.id}">Open messages</button>`;
+    return `<button class="btn small" data-act="thread" data-id="${esc(l.id)}">Open messages</button>`;
   }
 
   function renderListings() {
@@ -158,7 +158,7 @@
           ${p.map((x) => `<div class="flag">${esc(x)}</div>`).join("")}
         </div>
         <div class="card-side">
-          ${l.photo ? `<img class="thumb" src="${esc(l.photo)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}
+          ${safeUrl(l.photo) ? `<img class="thumb" src="${esc(l.photo)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ""}
           ${l.perPersonOnly && l.beds > 1
             ? `<div class="price">${money(l.rentPerPerson)}<small>/person</small></div><div class="source">≈ ${money(l.rent)}/mo whole unit</div>`
             : `<div class="price">${money(l.rent)}<small>/mo</small></div>${l.rentPerPerson && l.beds > 1 ? `<div class="source">${money(l.rentPerPerson)}/person</div>` : ""}`}
@@ -191,7 +191,7 @@
     $("view-outreach").innerHTML = `
       <div class="outreach">
         <div class="panel">${list
-          .map((l) => `<button type="button" class="thread-item" data-act="thread" data-id="${l.id}" aria-current="${l.id === cur.id}">
+          .map((l) => `<button type="button" class="thread-item" data-act="thread" data-id="${esc(l.id)}" aria-current="${l.id === cur.id}">
             <span class="name">${esc(l.landlord)}</span>${pill(l.outreach)}
             <span class="sub muted">${esc(l.address)}${last(l.id) ? ` · ${fmtDate(last(l.id).at)}` : ""}</span></button>`)
           .join("")}</div>
@@ -308,6 +308,11 @@
       case "show-viewing": state.tab = "viewings"; renderHeader(); break;
     }
   });
+
+  // Broken listing photos are removed (a delegated listener: inline onerror would need a weaker CSP).
+  $("view-listings").addEventListener("error", (e) => {
+    if (e.target.matches?.("img.thumb")) e.target.remove();
+  }, true);
 
   $("i-commute").addEventListener("input", (e) => ($("i-commute-val").textContent = `${e.target.value} min`));
 

@@ -68,6 +68,7 @@ def compute_commutes(session: Session, units: Iterable[Unit], destinations: Iter
     destinations = list(destinations or settings.market.destinations)
     written = 0
     use_ors = bool(settings.ors_api_key)
+    budget = settings.ors_max_requests  # ORS has a daily quota; the rest fall back to estimates
     own = client is None and use_ors
     if own:
         client = httpx.Client(timeout=60, headers={"User-Agent": settings.user_agent})
@@ -77,7 +78,12 @@ def compute_commutes(session: Session, units: Iterable[Unit], destinations: Iter
                 for i in range(0, len(units), BATCH):
                     chunk = units[i:i + BATCH]
                     results = None
+                    if use_ors and budget <= 0:
+                        use_ors = False
+                        log.warning("ORS request budget (%d) spent; estimating the rest until the next run",
+                                    settings.ors_max_requests)
                     if use_ors:
+                        budget -= 1
                         try:
                             results = _ors_matrix(client, mode, dest, chunk)
                         except (httpx.HTTPError, KeyError, ValueError) as e:
