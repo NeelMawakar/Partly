@@ -50,7 +50,8 @@ NAT64 gateway. Each crawl records which protection applied (`connection_mode`: `
 
 ```bash
 cd backend
-python -m venv .venv && .venv/bin/pip install -r requirements.txt
+python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt   # Python 3.10+
+.venv/bin/pip install -r requirements-dev.txt              # tests, ruff, pip-audit
 .venv/bin/python -m partly.cli crawl                      # all sources (~40 min, mostly OSU)
 .venv/bin/python -m partly.cli crawl --source krg         # one source
 .venv/bin/python -m partly.cli crawl --source osu_offcampus --max-pages 2 --max-details 20   # quick sample
@@ -70,6 +71,23 @@ Opening `frontend/index.html` without the API still works: it falls back to mock
 | `PARTLY_USER_AGENT` | `PartlyBot/0.1` | Crawler identity; add contact info |
 | `PARTLY_MIN_DELAY` | `2.0` | Seconds between requests per host |
 | `PARTLY_CRAWL_HOURS` | `6` | Scheduler interval |
+| `PARTLY_ENV` | `development` | `production` turns on HSTS, hides `/docs`, and rate-limits by the proxy's `X-Forwarded-For` |
+| `PARTLY_CORS_ORIGINS` | unset | Comma-separated origins allowed to call the API cross-site; unset means same-origin only |
+| `PARTLY_RATE_LIMIT_PER_MIN` | `120` | `/api/*` requests per minute per client IP, per process (429 + `Retry-After` beyond it) |
+| `PARTLY_ORS_MAX_REQUESTS` | `200` | OpenRouteService calls per enrich run; the rest use estimates and are retried next run |
+| `PARTLY_GEOCODE_MAX_PER_RUN` | `300` | Nominatim lookups per enrich run; the rest wait for the next run |
+
+### Production on Vercel
+
+- Set `PARTLY_ENV=production` and the other variables in the Vercel project settings, never in the repo.
+- The in-app rate limit counts per function instance, so it's only a backstop. Add a **Vercel Firewall
+  rate-limit rule** for `/api/*` as the real limit.
+- `/api/*` responses carry `Cache-Control: s-maxage=300`, so Vercel's edge serves repeat requests without
+  invoking the function. Responses must stay non-personal while this header is set.
+- SQLite doesn't persist on Vercel: point `PARTLY_DB_URL` at Postgres. The crawler (~40 min) and
+  `partly.scheduler` must run outside Vercel (e.g. a GitHub Actions cron or a small worker).
+- The `@claude` GitHub workflow is capped at 10 turns and 15 minutes per run. Also set a monthly spend
+  limit on its `ANTHROPIC_API_KEY` in the Anthropic Console.
 
 ### How the data fits together
 

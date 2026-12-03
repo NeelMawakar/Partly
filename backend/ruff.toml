@@ -1,0 +1,5 @@
+target-version = "py312"
+
+[lint]
+# House style: `l` for a listing, small lambda helpers in tests.
+ignore = ["E741", "E731"]
