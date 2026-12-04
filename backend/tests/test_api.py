@@ -204,7 +204,7 @@ def test_rate_limit_returns_429_with_retry_after(client, monkeypatch):
     assert r.status_code == 429 and 1 <= int(r.headers["retry-after"]) <= 60
     assert "cache-control" not in r.headers
     assert c.get("/").status_code == 200  # static files aren't limited
-    # Without PARTLY_TRUST_PROXY (even in production) client headers can't dodge the limit.
+    # Without PARTLY_CLIENT_IP_HEADER (even in production) client headers can't dodge the limit.
     spoof = {"X-Forwarded-For": "1.2.3.4", "X-Real-IP": "5.6.7.8"}
     assert c.get("/api/meta", headers=spoof).status_code == 429
     prod = _app_client(monkeypatch, rate_limit_per_min=1, env="production")
@@ -212,15 +212,22 @@ def test_rate_limit_returns_429_with_retry_after(client, monkeypatch):
     assert prod.get("/api/meta", headers=spoof).status_code == 429
 
 
-def test_rate_limit_is_per_client_behind_a_trusted_proxy(client, monkeypatch):
-    c = _app_client(monkeypatch, rate_limit_per_min=1, trust_proxy=True)
+def test_rate_limit_keys_on_the_configured_client_ip_header(client, monkeypatch):
+    c = _app_client(monkeypatch, rate_limit_per_min=1, client_ip_header="x-real-ip")  # Vercel
     ok = lambda h: c.get("/api/meta", headers=h).status_code
     assert ok({"X-Real-IP": "1.1.1.1"}) == 200
     assert ok({"X-Real-IP": "1.1.1.1"}) == 429
     assert ok({"X-Real-IP": "2.2.2.2"}) == 200
-    # The proxy appends the real client last; a forged earlier entry doesn't buy a new bucket.
+
+
+def test_unconfigured_client_ip_headers_are_ignored(client, monkeypatch):
+    # Behind a proxy that only appends X-Forwarded-For, a forged X-Real-IP must not buy a bucket.
+    c = _app_client(monkeypatch, rate_limit_per_min=1, client_ip_header="x-forwarded-for")
+    ok = lambda h: c.get("/api/meta", headers=h).status_code
     assert ok({"X-Forwarded-For": "3.3.3.3"}) == 200
-    assert ok({"X-Forwarded-For": "9.9.9.9, 3.3.3.3"}) == 429
+    assert ok({"X-Forwarded-For": "3.3.3.3", "X-Real-IP": "6.6.6.1"}) == 429
+    assert ok({"X-Forwarded-For": "9.9.9.9, 3.3.3.3"}) == 429  # forged earlier entry: same client
+    assert ok({"X-Forwarded-For": "4.4.4.4"}) == 200
 
 
 def test_rate_limiter_window_slides():

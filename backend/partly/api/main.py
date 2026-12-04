@@ -241,14 +241,12 @@ class _Frontend(StaticFiles):
 
 
 def _client_ip(request: Request) -> str:
-    # Client-supplied headers are only trusted behind a proxy that sets them (PARTLY_TRUST_PROXY).
-    # Use X-Real-IP, else the last X-Forwarded-For entry: the one our proxy appended. Earlier
-    # entries come from the client and can be forged to get a fresh rate-limit bucket.
-    if settings.trust_proxy:
-        if real := request.headers.get("x-real-ip", "").strip():
-            return real
-        if fwd := request.headers.get("x-forwarded-for"):
-            return fwd.split(",")[-1].strip()
+    # Only the one header named in PARTLY_CLIENT_IP_HEADER is read: any other could be passed
+    # through from the client and forged for a fresh rate-limit bucket. Take its last entry, the
+    # one our proxy added (earlier X-Forwarded-For entries come from the client).
+    if settings.client_ip_header and (value := request.headers.get(settings.client_ip_header)):
+        if ip := value.split(",")[-1].strip():
+            return ip
     return request.client.host if request.client else "unknown"
 
 

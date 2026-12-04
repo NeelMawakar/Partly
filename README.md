@@ -72,7 +72,7 @@ Opening `frontend/index.html` without the API still works: it falls back to mock
 | `PARTLY_MIN_DELAY` | `2.0` | Seconds between requests per host |
 | `PARTLY_CRAWL_HOURS` | `6` | Scheduler interval |
 | `PARTLY_ENV` | `development` | `production` turns on HSTS and hides `/docs` |
-| `PARTLY_TRUST_PROXY` | unset | `1` only behind a proxy that sets the client address (Vercel does): rate limits key on `X-Real-IP`, else the last `X-Forwarded-For` entry |
+| `PARTLY_CLIENT_IP_HEADER` | unset | The one header that holds the real client IP, which your proxy must set, not pass through: `x-real-ip` on Vercel. Rate limits key on it (last entry for `x-forwarded-for`); unset means the socket address |
 | `PARTLY_CORS_ORIGINS` | unset | Comma-separated origins allowed to call the API cross-site; unset means same-origin only |
 | `PARTLY_RATE_LIMIT_PER_MIN` | `120` | `/api/*` requests per minute per client IP, per process (429 + `Retry-After` beyond it) |
 | `PARTLY_ORS_MAX_REQUESTS` | `200` | OpenRouteService calls per enrich run; the rest use estimates and are retried next run |
@@ -80,7 +80,10 @@ Opening `frontend/index.html` without the API still works: it falls back to mock
 
 ### Production on Vercel
 
-- Set `PARTLY_ENV=production`, `PARTLY_TRUST_PROXY=1` and the other variables in the Vercel project settings, never in the repo.
+- Set `PARTLY_ENV=production`, `PARTLY_CLIENT_IP_HEADER=x-real-ip` and the other variables in the Vercel project settings, never in the repo.
+- If another proxy or CDN sits in front of Vercel (e.g. Cloudflare), `x-real-ip` becomes that proxy's
+  address and every user shares a few rate-limit buckets. Point `PARTLY_CLIENT_IP_HEADER` at the header
+  the outer proxy sets to the real client IP instead (`cf-connecting-ip` for Cloudflare).
 - The in-app rate limit counts per function instance, so it's only a backstop. Add a **Vercel Firewall
   rate-limit rule** for `/api/*` as the real limit.
 - `/api/*` responses carry `Cache-Control: s-maxage=300`, so Vercel's edge serves repeat requests without
