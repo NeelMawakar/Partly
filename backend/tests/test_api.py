@@ -204,16 +204,23 @@ def test_rate_limit_returns_429_with_retry_after(client, monkeypatch):
     assert r.status_code == 429 and 1 <= int(r.headers["retry-after"]) <= 60
     assert "cache-control" not in r.headers
     assert c.get("/").status_code == 200  # static files aren't limited
-    # Outside production X-Forwarded-For is spoofable, so it can't be used to dodge the limit.
-    assert c.get("/api/meta", headers={"X-Forwarded-For": "1.2.3.4"}).status_code == 429
+    # Without PARTLY_TRUST_PROXY (even in production) client headers can't dodge the limit.
+    spoof = {"X-Forwarded-For": "1.2.3.4", "X-Real-IP": "5.6.7.8"}
+    assert c.get("/api/meta", headers=spoof).status_code == 429
+    prod = _app_client(monkeypatch, rate_limit_per_min=1, env="production")
+    prod.get("/api/meta")
+    assert prod.get("/api/meta", headers=spoof).status_code == 429
 
 
-def test_rate_limit_is_per_client_behind_the_proxy(client, monkeypatch):
-    c = _app_client(monkeypatch, rate_limit_per_min=1, env="production")
-    a, b = {"X-Forwarded-For": "1.1.1.1, 10.0.0.1"}, {"X-Forwarded-For": "2.2.2.2"}
-    assert c.get("/api/meta", headers=a).status_code == 200
-    assert c.get("/api/meta", headers=a).status_code == 429
-    assert c.get("/api/meta", headers=b).status_code == 200
+def test_rate_limit_is_per_client_behind_a_trusted_proxy(client, monkeypatch):
+    c = _app_client(monkeypatch, rate_limit_per_min=1, trust_proxy=True)
+    ok = lambda h: c.get("/api/meta", headers=h).status_code
+    assert ok({"X-Real-IP": "1.1.1.1"}) == 200
+    assert ok({"X-Real-IP": "1.1.1.1"}) == 429
+    assert ok({"X-Real-IP": "2.2.2.2"}) == 200
+    # The proxy appends the real client last; a forged earlier entry doesn't buy a new bucket.
+    assert ok({"X-Forwarded-For": "3.3.3.3"}) == 200
+    assert ok({"X-Forwarded-For": "9.9.9.9, 3.3.3.3"}) == 429
 
 
 def test_rate_limiter_window_slides():
@@ -228,3 +235,24 @@ def test_rate_limiter_window_slides():
     now[0] = 60
     assert rl.check("a") == 0
     assert retry_after(0.2) == "1" and retry_after(49.1) == "50"
+
+
+def test_rate_limiter_sweeps_idle_clients_at_most_once_per_window(monkeypatch):
+    from partly.api.limits import RateLimiter
+
+    monkeypatch.setattr(RateLimiter, "max_keys", 2)
+    now = [0.0]
+    rl = RateLimiter(5, window=60, clock=lambda: now[0])
+
+    def hit(t, *keys):
+        now[0] = t
+        for k in keys:
+            rl.check(k)
+        return set(rl._hits)
+
+    hit(0, "a")
+    assert hit(59, "b", "c") == {"a", "b", "c"}  # over max_keys, but nothing idle yet
+    assert hit(61, "d") == {"b", "c", "d"}  # a went idle: swept
+    # b and c are idle by t=120, but the last sweep was under a window ago: no rescan yet.
+    assert hit(120, "e") == {"b", "c", "d", "e"}
+    assert hit(121, "f") == {"e", "f"}

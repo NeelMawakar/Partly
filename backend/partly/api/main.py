@@ -241,9 +241,14 @@ class _Frontend(StaticFiles):
 
 
 def _client_ip(request: Request) -> str:
-    # Behind Vercel the proxy sets X-Forwarded-For to the real client; elsewhere it's spoofable.
-    if settings.production and (fwd := request.headers.get("x-forwarded-for")):
-        return fwd.split(",")[0].strip()
+    # Client-supplied headers are only trusted behind a proxy that sets them (PARTLY_TRUST_PROXY).
+    # Use X-Real-IP, else the last X-Forwarded-For entry: the one our proxy appended. Earlier
+    # entries come from the client and can be forged to get a fresh rate-limit bucket.
+    if settings.trust_proxy:
+        if real := request.headers.get("x-real-ip", "").strip():
+            return real
+        if fwd := request.headers.get("x-forwarded-for"):
+            return fwd.split(",")[-1].strip()
     return request.client.host if request.client else "unknown"
 
 

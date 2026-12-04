@@ -59,8 +59,11 @@ class Settings:
         default_factory=lambda: float(os.environ.get("PARTLY_CRAWL_HOURS", "6"))
     )
     market: Market = COLUMBUS
-    # "production" turns on HSTS, hides /docs and trusts the proxy's X-Forwarded-For (Vercel).
+    # "production" turns on HSTS and hides /docs.
     env: str = field(default_factory=lambda: os.environ.get("PARTLY_ENV", "development"))
+    # Set only behind a proxy that sets the client address (Vercel does): rate limits then key on
+    # X-Real-IP / the proxy-added X-Forwarded-For entry instead of the socket peer.
+    trust_proxy: bool = field(default_factory=lambda: os.environ.get("PARTLY_TRUST_PROXY", "") == "1")
     # Origins allowed to call the API cross-site. Empty: same-origin only.
     cors_origins: tuple[str, ...] = field(default_factory=lambda: tuple(
         o.strip() for o in os.environ.get("PARTLY_CORS_ORIGINS", "").split(",") if o.strip()))

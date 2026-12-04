@@ -538,8 +538,35 @@ def test_geocoding_is_capped_per_run(db, monkeypatch):
     monkeypatch.setattr(settings, "geocode_max_per_run", 2)
     looked_up = []
     monkeypatch.setattr(runmod, "geocode", lambda session, street, *a: looked_up.append(street))
-    assert runmod.enrich()["geocode_misses"] == 2
+    assert runmod.enrich()["geocode_misses"] == 3
     assert len(looked_up) == 2
+
+
+def test_cached_geocode_misses_do_not_use_up_the_cap(db, monkeypatch):
+    import httpx
+
+    from partly.config import settings
+    from partly.models import GeocodeCache
+    from partly.pipeline import geocode as g
+    from partly.pipeline import run as runmod
+
+    for i in range(3):
+        db.add(Unit(address_key=f"{i}|", street=f"{i} Nowhere St"))
+    for i in range(2):  # the first two are known misses
+        db.add(GeocodeCache(query=g.cache_key(f"{i} Nowhere St", "Columbus", "OH", None), found=False))
+    db.commit()
+    monkeypatch.setattr(settings, "geocode_max_per_run", 2)
+    monkeypatch.setattr(g.time, "sleep", lambda s: None)
+    sent = []
+
+    def handler(req):
+        sent.append(req.url.params["street"])
+        return httpx.Response(200, json=[{"lat": "40", "lon": "-83"}])
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(runmod, "geocode", lambda s, *a: g.geocode(s, *a, client=client))
+    assert runmod.enrich()["geocoded"] == 1
+    assert sent == ["2 Nowhere St"]  # the new unit is looked up; the cached misses cost nothing
 
 
 @pytest.mark.parametrize("complete,warned", [(True, False), (False, True)])

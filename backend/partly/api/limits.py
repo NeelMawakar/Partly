@@ -12,10 +12,13 @@ from collections import defaultdict, deque
 
 
 class RateLimiter:
+    max_keys = 10_000
+
     def __init__(self, limit: int, window: float = 60.0, clock=time.monotonic):
         self.limit, self.window, self.clock = limit, window, clock
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
+        self._last_sweep = clock()
 
     def check(self, key: str) -> float:
         """Record a hit for `key`. Returns 0 if allowed, else seconds until it would be."""
@@ -27,8 +30,10 @@ class RateLimiter:
             if len(hits) >= self.limit:
                 return hits[0] + self.window - now
             hits.append(now)
-            # Forget idle clients so the table can't grow without bound.
-            if len(self._hits) > 10_000:
+            # Forget idle clients so the table can't grow without bound. At most once per window:
+            # under a flood of distinct clients a sweep on every request would itself be the DoS.
+            if len(self._hits) > self.max_keys and now - self._last_sweep >= self.window:
+                self._last_sweep = now
                 for k in [k for k, v in self._hits.items() if not v or v[-1] <= now - self.window]:
                     del self._hits[k]
             return 0.0

@@ -7,12 +7,12 @@ from sqlmodel import Session, select
 
 from ..config import settings
 from ..db import get_engine, init_db
-from ..models import CrawlRun, Unit, utcnow
+from ..models import CrawlRun, GeocodeCache, Unit, utcnow
 from ..scrapers.base import Fetcher
 from ..scrapers.registry import SCRAPERS
 from .commute import compute_commutes, units_needing_commutes
 from .dedupe import deactivate_unseen, delete_orphan_landlords, upsert_listing
-from .geocode import geocode
+from .geocode import cache_key, geocode
 
 log = logging.getLogger(__name__)
 
@@ -97,11 +97,15 @@ def enrich() -> dict:
     """Geocode units without coordinates, then fill commute times."""
     init_db()
     with Session(get_engine()) as session:
-        # Capped per run (Nominatim allows ~1 request/s); the rest are picked up next run.
-        missing = session.exec(select(Unit).where(Unit.lat.is_(None), Unit.active == True)  # noqa: E712
-                               .limit(settings.geocode_max_per_run)).all()
-        geocoded = 0
+        missing = session.exec(select(Unit).where(Unit.lat.is_(None), Unit.active == True)).all()  # noqa: E712
+        geocoded = lookups = 0
         for unit in missing:
+            # Cap network lookups, not units (Nominatim allows ~1 request/s): cached answers are
+            # free, and known misses must not use up the cap and starve new units.
+            if session.get(GeocodeCache, cache_key(unit.street, unit.city, unit.state, unit.zip)) is None:
+                if lookups >= settings.geocode_max_per_run:
+                    continue
+                lookups += 1
             hit = geocode(session, unit.street, unit.city, unit.state, unit.zip)
             if hit:
                 unit.lat, unit.lng, unit.geocode_source = hit[0], hit[1], "nominatim"

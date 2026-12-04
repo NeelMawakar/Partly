@@ -19,14 +19,14 @@ log = logging.getLogger(__name__)
 _last_call = 0.0
 
 
-def _query(street: str, city: str, state: str, zip_code: Optional[str]) -> str:
+def cache_key(street: str, city: str, state: str, zip_code: Optional[str]) -> str:
     return ", ".join(p for p in (street, city, state, zip_code) if p).lower()
 
 
 def geocode(session: Session, street: str, city: str, state: str, zip_code: Optional[str] = None,
             client: httpx.Client | None = None) -> Optional[tuple[float, float]]:
     global _last_call
-    key = _query(street, city, state, zip_code)
+    key = cache_key(street, city, state, zip_code)
     cached = session.get(GeocodeCache, key)
     if cached is not None:
         return (cached.lat, cached.lng) if cached.found else None
